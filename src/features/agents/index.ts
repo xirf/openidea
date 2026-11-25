@@ -26,6 +26,7 @@ import {
   registerToolWindow,
   toolWindowService,
 } from "@/workbench/contributions";
+import { notifyToolWindowContentChanged, registerToolWindowContentNavigator } from "@/workbench/toolwindows/content";
 import { AgentsStatus } from "./AgentsStatus";
 import { activateSettingsPages } from "./settingsPages";
 import {
@@ -51,6 +52,7 @@ import {
   connect,
   disconnect,
   openHome,
+  openTask,
   refreshModels,
   refreshProviders,
   refreshTaskModels,
@@ -145,6 +147,40 @@ export function activate(): () => void {
         return n || null;
       },
     }),
+    registerToolWindowContentNavigator(TOOL_WINDOW, {
+      current: () => {
+        const s = useAgents.getState();
+        if (s.sessionLocation !== "toolWindow") return null;
+        if (s.homeOpen) return "home";
+        return s.docked ? `task:${s.docked}` : "list";
+      },
+      restore: (content) => {
+        const s = useAgents.getState();
+        if (s.sessionLocation !== "toolWindow") return false;
+        if (content === "home") {
+          openHome();
+          return true;
+        }
+        if (content.startsWith("task:")) {
+          const task = content.slice("task:".length);
+          if (!s.tasks.has(task)) return false;
+          openTask(task);
+          return true;
+        }
+        if (content === "list") {
+          if (s.docked || s.homeOpen) useAgents.setState({ docked: null, homeOpen: false });
+          return true;
+        }
+        return false;
+      },
+    }),
+    useAgents.subscribe((s, prev) => {
+      if (
+        s.sessionLocation === "toolWindow" &&
+        (s.docked !== prev.docked || s.homeOpen !== prev.homeOpen || s.sessionLocation !== prev.sessionLocation)
+      )
+        notifyToolWindowContentChanged(TOOL_WINDOW);
+    }),
     registerOverlay({
       id: "agents.importSessions",
       component: lazyWhen(
@@ -167,6 +203,13 @@ export function activate(): () => void {
       trailing: (input) => createElement(TaskStatusMark, { task: (input.data as { task: string }).task }),
       // Tabs of tasks deleted meanwhile are closed when the tasks load (`connect`).
       restorable: true,
+      canNavigate: (input, open) => {
+        if (open) return true;
+        const task = (input.data as { task?: string } | undefined)?.task;
+        if (!task) return false;
+        const s = useAgents.getState();
+        return !s.loaded || s.tasks.has(task);
+      },
       onTabClose: (tabId) => clearAgentTabFontZoom(tabId),
       prepareWindowInput: prepareTaskWindowInput,
       onClose: (input) => {
@@ -190,6 +233,13 @@ export function activate(): () => void {
       },
       icon: () => "diff",
       restorable: true,
+      canNavigate: (input, open) => {
+        if (open) return true;
+        const task = (input.data as { task?: string } | undefined)?.task;
+        if (!task) return false;
+        const s = useAgents.getState();
+        return !s.loaded || s.tasks.has(task);
+      },
       onClose: (input) => releaseClosedTaskCache((input.data as { task: string }).task),
     }),
     registerEditorKind({

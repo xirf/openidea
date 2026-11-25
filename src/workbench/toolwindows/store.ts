@@ -645,6 +645,14 @@ export function focusToolWindow(id: string) {
   update({ focusRequest: { id, seq: ++focusSeq }, lastActive: id }, false);
 }
 
+/** Cancels any pending tool-window focus request (e.g. when Back/Forward moves straight to the editor). */
+export function clearToolWindowFocusRequest() {
+  const req = useToolWindowLayout.getState().focusRequest;
+  if (!req) return;
+  servedFocusSeq = req.seq;
+  useToolWindowLayout.setState({ focusRequest: null });
+}
+
 /** Whether Hide All Tool Windows would now restore the windows it hid (nothing visible, a stash kept). */
 export function toolWindowsRestorable(
   s: Pick<ToolWindowLayoutState, "visible" | "stashed"> = useToolWindowLayout.getState(),

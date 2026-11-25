@@ -270,6 +270,52 @@ describe("navigation history", () => {
     expect(h.entries).toHaveLength(2);
     expect(h.index).toBe(0);
   });
+
+  it("tracks tool windows, inner content tabs, split panes, and non-path inputs while keeping snapshots text-only", () => {
+    const h = new NavigationHistory();
+    const agent = { kind: "agent-session", key: "agent:t1", data: { task: "t1" } };
+    h.update({ path: "/p/a.ts", line: 10, col: 0, paneId: "p1" }, true);
+    h.update({ path: "/p/a.ts", line: 10, col: 0, paneId: "p2" }, true);
+    h.update({ path: "", line: 0, col: 0, input: agent, paneId: "p1" }, true);
+    h.update({ path: "", line: 0, col: 0, toolWindow: { id: "terminal", content: "t1" } }, true);
+    h.update({ path: "", line: 0, col: 0, toolWindow: { id: "terminal", content: "t2" } }, true);
+    h.update({ path: "", line: 0, col: 0, toolWindow: { id: "plugin.k8s:k8s" } }, true);
+
+    expect(h.entries).toHaveLength(6);
+    expect(h.snapshot()).toMatchObject({
+      index: 1,
+      entries: [
+        { path: "/p/a.ts", paneId: "p1" },
+        { path: "/p/a.ts", paneId: "p2" },
+      ],
+    });
+
+    // Skipping rejected entries preserves valid navigation order and keeps index intact if nothing matches.
+    expect(h.back((loc) => loc.toolWindow?.content !== "t2")).toMatchObject({
+      toolWindow: { id: "terminal", content: "t1" },
+    });
+    expect(h.back(() => false)).toBeNull();
+    expect(h.current).toMatchObject({ toolWindow: { id: "terminal", content: "t1" } });
+
+    // replaceCurrent updates in place without dropping the forward stack.
+    h.replaceCurrent({ path: "", line: 0, col: 0, toolWindow: { id: "terminal", content: "t1-fallback" } });
+    expect(h.canGoForward()).toBe(true);
+    expect(h.forward((loc) => loc.toolWindow?.content !== "t2")).toMatchObject({
+      toolWindow: { id: "plugin.k8s:k8s" },
+    });
+  });
+
+  it("removePath ignores tool windows, ignores empty paths, and collapses adjacent duplicates", () => {
+    const h = new NavigationHistory();
+    h.update({ path: "", line: 0, col: 0, toolWindow: { id: "project" } }, true);
+    h.update({ path: "/p/gone.ts", line: 5, col: 0 }, true);
+    h.update({ path: "", line: 0, col: 0, toolWindow: { id: "project" } }, true);
+    h.removePath("");
+    expect(h.entries).toHaveLength(3);
+    h.removePath("/p/gone.ts");
+    expect(h.entries).toHaveLength(1);
+    expect(h.current).toMatchObject({ toolWindow: { id: "project" } });
+  });
 });
 
 describe("selection stack", () => {

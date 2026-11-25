@@ -21,6 +21,7 @@ import {
   registerToolWindow,
   toolWindowService,
 } from "@/workbench/contributions";
+import { registerToolWindowContentNavigator } from "@/workbench/toolwindows/content";
 import { lazyComponent } from "@/ui";
 import {
   CLI_KIND,
@@ -32,6 +33,7 @@ import {
   moveTerminalToEditor,
   openNewTerminalInEditor,
   splitCliTab,
+  useClis,
 } from "./cli";
 import { installTerminalKeys } from "./keys";
 import { loadTerminalRuntime, terminalRuntime } from "./loader";
@@ -157,6 +159,16 @@ export function activate(): () => void {
         },
       },
     }),
+    registerToolWindowContentNavigator(WINDOW, {
+      current: () => terminalRuntime()?.useTerminals.getState().activeTab ?? null,
+      restore: (tabId) => {
+        const rt = terminalRuntime();
+        if (!rt || !rt.useTerminals.getState().tabs.some((t) => t.id === tabId)) return false;
+        rt.selectTab(tabId);
+        focusActiveSoon();
+        return true;
+      },
+    }),
     // Terminal sessions moved to the editor (#2202): saved with the editor session, kept alive while hidden.
     registerEditorKind({
       kind: CLI_KIND,
@@ -170,6 +182,7 @@ export function activate(): () => void {
       keepAlive: true,
       singleton: true,
       splitInput: splitCliTab,
+      canNavigate: (input, open) => open || !!useClis.getState().sessions[input.key],
       onClose: (input) => terminalRuntime()?.disposeCli(input.key),
       isBusy: (input) => terminalRuntime()?.cliBusy(input.key) ?? false,
     }),

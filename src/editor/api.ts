@@ -607,6 +607,12 @@ export async function contributedIntentionsAsync(
 
 // --- navigation history ------------------------------------------------------
 
+/** A tool window (and optional inner content tab/view) recorded in Back/Forward history. */
+export interface ToolWindowNavTarget {
+  id: string;
+  content?: string;
+}
+
 /** One entry of the Back/Forward (⌘[ / ⌘]) history. 0-based line, UTF-16 col. */
 export interface NavigationLocation {
   path: string;
@@ -614,8 +620,12 @@ export interface NavigationLocation {
   col: number;
   /** `Date.now()` when the location was last visited. */
   time: number;
-  /** A place that is a tab rather than a text position (a diff), opened with this input on Back. */
+  /** A place that is a tab rather than a text position (diff, agent chat, terminal tab…), opened with this input on Back. */
   input?: EditorInput;
+  /** Split pane holding the editor tab when recorded, so Back/Forward returns to the same split when it still exists. */
+  paneId?: string;
+  /** A tool window (and optional inner content tab/view) when the place is outside the editor area. */
+  toolWindow?: ToolWindowNavTarget;
 }
 
 export interface NavigationHistorySnapshot {

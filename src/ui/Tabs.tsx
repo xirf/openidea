@@ -110,10 +110,18 @@ function previewOrder(ids: readonly string[], id: string, index: number): Map<st
   return new Map(order.map((it, i) => [it, i]));
 }
 
-/** A tab strip as seen from its container: close or pin the selected tab when it can be. */
+/** A tab strip as seen from its container: close, pin, inspect or select its tabs. */
 export interface TabStripHandle {
   closeSelected(): boolean;
   togglePinSelected(): boolean;
+  /** Currently selected tab id in this strip, or null when none is selected. */
+  activeId?(): string | null;
+  /** Selects `id` if this strip contains it; returns true when found. */
+  select?(id: string): boolean;
+  /** Whether this strip or its selected tabpanel currently holds DOM focus. */
+  hasFocus?(): boolean;
+  /** Subscribes to changes of the strip's selected tab id. */
+  subscribe?(listener: () => void): () => void;
 }
 
 /**
@@ -202,10 +210,18 @@ export function Tabs({
   const [dragging, setDragging] = useState<string | null>(null);
 
   const register = useContext(TabStripRegistry);
-  const latest = useRef({ items, activeId, onClose, onTogglePin, protectPinned });
+  const stripRef = useRef<HTMLDivElement>(null);
+  const activeListeners = useRef(new Set<() => void>());
+  const latest = useRef({ items, activeId, onSelect, onClose, onTogglePin, protectPinned, panelIdPrefix });
   useLayoutEffect(() => {
-    latest.current = { items, activeId, onClose, onTogglePin, protectPinned };
+    latest.current = { items, activeId, onSelect, onClose, onTogglePin, protectPinned, panelIdPrefix };
   });
+  const prevActiveId = useRef(activeId);
+  useEffect(() => {
+    if (prevActiveId.current === activeId) return;
+    prevActiveId.current = activeId;
+    activeListeners.current.forEach((fn) => fn());
+  }, [activeId]);
   useEffect(
     () =>
       register?.({
@@ -222,11 +238,34 @@ export function Tabs({
           onTogglePin(activeId!);
           return true;
         },
+        activeId: () => latest.current.activeId,
+        select: (id) => {
+          const { items, onSelect } = latest.current;
+          if (!items.some((it) => it.id === id)) return false;
+          onSelect(id);
+          return true;
+        },
+        hasFocus: () => {
+          if (typeof document === "undefined") return false;
+          const active = document.activeElement;
+          if (!active) return false;
+          if (stripRef.current?.contains(active)) return true;
+          const { activeId, panelIdPrefix } = latest.current;
+          if (activeId && panelIdPrefix) {
+            const panel = document.getElementById(`${panelIdPrefix}-panel-${activeId}`);
+            if (panel?.contains(active)) return true;
+          }
+          return false;
+        },
+        subscribe: (listener) => {
+          const listeners = activeListeners.current;
+          listeners.add(listener);
+          return () => void listeners.delete(listener);
+        },
       }),
     [register],
   );
 
-  const stripRef = useRef<HTMLDivElement>(null);
   // Re-read on every drag event: items and handlers change while the strip stays registered.
   const dropState = useRef({ items, dnd, vertical });
   useLayoutEffect(() => {

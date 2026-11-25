@@ -11,9 +11,23 @@ import {
   registerEditorKind,
   registerMenuGroup,
   registerTextEditorWrapper,
+  registerToolWindow,
   setProjectViewLead,
   useProjectViewLead,
 } from "@/workbench/contributions";
+import { installFocusTracking } from "@/workbench/focus";
+import { notifyToolWindowContentChanged, registerToolWindowContentNavigator } from "@/workbench/toolwindows/content";
+import {
+  hideToolWindow,
+  isToolWindowVisible,
+  loadToolWindowLayout,
+  resetToolWindowLayout,
+  setFocusedToolWindow,
+  setToolWindowViewMode,
+  showToolWindow,
+  toggleMaximizeToolWindow,
+  useToolWindowLayout,
+} from "@/workbench/toolwindows/store";
 import { registerActions } from "@/platform/actions";
 import { IpcError, type ErrorKind } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
@@ -906,5 +920,260 @@ describe("editor action when clauses", () => {
     ["EDITOR_WHEN", EDITOR_WHEN],
   ])("%s leaves keys to a tool window's speed search, e.g. ⌘⌫ to Delete Line", (_, when) => {
     expect(evaluateWhen(when, { ...editorBehind, toolWindowFocus: true })).toBe(false);
+  });
+});
+
+describe("cross-window Back / Forward navigation", () => {
+  const disposers: Array<() => void> = [];
+  const Empty = () => null;
+
+  function setupWorkbench() {
+    localStorage.clear();
+    resetToolWindowLayout();
+    useProject.setState({ project: { root: "/p", name: "p", trusted: true } as never, lightEdit: false });
+    disposers.push(
+      registerToolWindow({ id: "project", title: "Project", icon: "folder", anchor: "left", component: Empty }),
+      registerToolWindow({ id: "terminal", title: "Terminal", icon: "terminal", anchor: "bottom", component: Empty }),
+      registerToolWindow({
+        id: "plugin.dengliu.kubernetes:kubernetes",
+        title: "Kubernetes",
+        icon: "plugin",
+        anchor: "right",
+        secondary: true,
+        component: Empty,
+      }),
+      registerToolWindow({ id: "agents", title: "Agents", icon: "agents", anchor: "right", component: Empty }),
+      installFocusTracking(setFocusedToolWindow),
+    );
+    loadToolWindowLayout("/p");
+    document.body.innerHTML = `
+      <div data-editor-area="">
+        <section data-pane-id="p1"><div id="ed-p1" tabindex="0"></div></section>
+      </div>
+      <section data-toolwindow="project">
+        <div data-toolwindow-actions=""><button id="tw-hide">Hide</button></div>
+        <div id="tw-project" tabindex="0"></div>
+      </section>
+      <section data-toolwindow="terminal"><div id="tw-terminal" tabindex="0"></div></section>
+      <section data-toolwindow="plugin.dengliu.kubernetes:kubernetes"><div id="tw-k8s" tabindex="0"></div></section>
+      <section data-toolwindow="agents"><div id="tw-agents" tabindex="0"></div></section>`;
+  }
+
+  afterEach(() => {
+    disposers
+      .splice(0)
+      .reverse()
+      .forEach((d) => d());
+    document.body.innerHTML = "";
+    resetToolWindowLayout();
+    useProject.setState({ project: null, lightEdit: false });
+  });
+
+  it("navigates back and forth across text editors, agent chat tabs, terminal tabs, and plugin tool windows", async () => {
+    setupWorkbench();
+    let activeTerminalTab = "t1";
+    const terminalTabs = new Set(["t1", "t2"]);
+    disposers.push(
+      registerToolWindowContentNavigator("terminal", {
+        current: () => activeTerminalTab,
+        restore: (id) => {
+          if (!terminalTabs.has(id)) return false;
+          activeTerminalTab = id;
+          return true;
+        },
+      }),
+    );
+
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "one\ntwo\n" }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.ts", { focus: false });
+    document.getElementById("ed-p1")!.focus();
+
+    // Open an Agent chat tab (no `path` on EditorInput).
+    const chat = { kind: "agent-session", key: "agent:task-1", data: { task: "task-1" } };
+    await ctrl.openInput(chat, { focus: false });
+
+    // Focus Terminal tab 1, then switch to tab 2.
+    showToolWindow("terminal", true);
+    document.getElementById("tw-terminal")!.focus();
+    activeTerminalTab = "t2";
+    notifyToolWindowContentChanged("terminal");
+
+    // Focus Kubernetes plugin tool window on the right split.
+    showToolWindow("plugin.dengliu.kubernetes:kubernetes", true);
+    document.getElementById("tw-k8s")!.focus();
+
+    // Clicking a tool window's Hide chrome button must not pollute navigation history.
+    document.getElementById("tw-hide")!.focus();
+    document.getElementById("tw-k8s")!.focus();
+
+    // Walk all the way back: k8s → terminal t2 → terminal t1 → agent chat → a.ts.
+    await ctrl.back();
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("terminal");
+    expect(activeTerminalTab).toBe("t2");
+    document.getElementById("tw-terminal")!.focus();
+
+    await ctrl.back();
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("terminal");
+    expect(activeTerminalTab).toBe("t1");
+
+    await ctrl.back();
+    expect(ctrl.activeInput()?.key).toBe(chat.key);
+    expect(useToolWindowLayout.getState().focused).toBeNull();
+
+    await ctrl.back();
+    expect(ctrl.activeSlot?.model.path).toBe("/p/a.ts");
+
+    // Walk forward again: a.ts → agent chat → terminal t1 → terminal t2 → k8s.
+    await ctrl.forward();
+    expect(ctrl.activeInput()?.key).toBe(chat.key);
+    await ctrl.forward();
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("terminal");
+    expect(activeTerminalTab).toBe("t1");
+    await ctrl.forward();
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("terminal");
+    expect(activeTerminalTab).toBe("t2");
+    await ctrl.forward();
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("plugin.dengliu.kubernetes:kubernetes");
+
+    // Recent Locations stays text-only.
+    expect(ctrl.nav.snapshot().entries.map((e) => e.path)).toEqual(["/p/a.ts"]);
+  });
+
+  it("reopens hidden, unpinned, undocked, and maximized tool windows cleanly on Back / Forward", async () => {
+    setupWorkbench();
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "a\n" }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.ts", { focus: false });
+    document.getElementById("ed-p1")!.focus();
+
+    // Undocked Project tool window hides automatically when focus returns to the editor.
+    setToolWindowViewMode("project", "undock");
+    document.getElementById("tw-project")!.focus();
+    expect(isToolWindowVisible("project")).toBe(true);
+
+    document.getElementById("ed-p1")!.focus();
+    expect(isToolWindowVisible("project")).toBe(false);
+
+    // Back reopens the undocked Project tool window.
+    await ctrl.back();
+    expect(isToolWindowVisible("project")).toBe(true);
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("project");
+    document.getElementById("tw-project")!.focus();
+
+    // Maximized Terminal → Back restores the maximized side so the editor is visible again.
+    showToolWindow("terminal", true);
+    toggleMaximizeToolWindow("terminal");
+    document.getElementById("tw-terminal")!.focus();
+    expect(useToolWindowLayout.getState().maximized).toBe("bottom");
+
+    await ctrl.back();
+    expect(isToolWindowVisible("project")).toBe(true);
+    expect(useToolWindowLayout.getState().maximized).toBeNull();
+    document.getElementById("tw-project")!.focus();
+
+    // Hide a tool window manually, focus editor, then Back reopens it.
+    showToolWindow("agents", true);
+    document.getElementById("tw-agents")!.focus();
+    hideToolWindow("agents");
+    document.getElementById("ed-p1")!.focus();
+    expect(isToolWindowVisible("agents")).toBe(false);
+
+    await ctrl.back();
+    expect(isToolWindowVisible("agents")).toBe(true);
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("agents");
+  });
+
+  it("skips unregistered tool windows and editor kinds that decline navigation", async () => {
+    setupWorkbench();
+    let taskExists = true;
+    const disposeKind = registerEditorKind({
+      kind: "ephemeral-task",
+      title: () => "Task",
+      component: () => null,
+      canNavigate: (_input, open) => open || taskExists,
+    });
+    const disposeTempTw = registerToolWindow({
+      id: "temp.plugin",
+      title: "Temp Plugin",
+      icon: "plugin",
+      anchor: "right",
+      component: Empty,
+    });
+    const tempEl = document.createElement("section");
+    tempEl.setAttribute("data-toolwindow", "temp.plugin");
+    tempEl.innerHTML = `<div id="tw-temp" tabindex="0"></div>`;
+    document.body.appendChild(tempEl);
+
+    try {
+      ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "a\n", "/p/b.ts": "b\n" }));
+      ctrl.start();
+      await ctrl.openFile("/p/a.ts", { focus: false });
+      const task = { kind: "ephemeral-task", key: "ephemeral:1" };
+      await ctrl.openInput(task, { focus: false });
+      showToolWindow("temp.plugin", true);
+      document.getElementById("tw-temp")!.focus();
+      await ctrl.openFile("/p/b.ts", { focus: false });
+      document.getElementById("ed-p1")!.focus();
+
+      // Remove both the plugin tool window and the deleted task.
+      disposeTempTw();
+      await ctrl.closeInput(task.key);
+      taskExists = false;
+
+      // Back skips both stale entries and lands straight on a.ts.
+      await ctrl.back();
+      expect(ctrl.activeSlot?.model.path).toBe("/p/a.ts");
+    } finally {
+      disposeKind();
+      disposeTempTw();
+    }
+  });
+
+  it("does not record an extra stop for the old caret line when clicking straight onto a new line from a tool window", async () => {
+    setupWorkbench();
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n");
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": lines }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.ts", { selection: { line: 2, col: 0 }, focus: false });
+    const slot = ctrl.activeSlot!;
+    const host = document.getElementById("ed-p1")!;
+    const view = slot.mount(host);
+    ctrl.onMounted(slot);
+    view.focus();
+
+    showToolWindow("project", true);
+    document.getElementById("tw-project")!.focus();
+
+    // Clicking line 30 focuses the editor then dispatches a pointer selection in the same turn.
+    view.focus();
+    const targetPos = view.state.doc.line(31).from;
+    view.dispatch({ selection: EditorSelection.cursor(targetPos), userEvent: "select.pointer" });
+
+    // One Back goes straight back to Project instead of stopping at old line 2 first.
+    await ctrl.back();
+    expect(useToolWindowLayout.getState().focusRequest?.id).toBe("project");
+    // Forward returns to line 30.
+    await ctrl.forward();
+    expect(ctrl.activeSlot?.caret().line).toBe(30);
+  });
+
+  it("returns to the recorded split pane when the same file is open in two panes", async () => {
+    setupWorkbench();
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "a\n" }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.ts", { focus: false });
+    const p1 = useTabs.getState().activePane;
+    ctrl.split(p1, "row");
+    await vi.waitFor(() => expect(Object.keys(useTabs.getState().panes)).toHaveLength(2));
+    const p2 = Object.keys(useTabs.getState().panes).find((id) => id !== p1)!;
+    const p2Tab = useTabs.getState().panes[p2]!.active!;
+    await ctrl.ensureSlot(p2Tab);
+    expect(useTabs.getState().activePane).toBe(p2);
+
+    await ctrl.back();
+    expect(useTabs.getState().activePane).toBe(p1);
+    await ctrl.forward();
+    expect(useTabs.getState().activePane).toBe(p2);
   });
 });

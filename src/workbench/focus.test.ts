@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setContext } from "@/platform/context";
-import { EDITOR_AREA_SELECTOR, focusEditor, installFocusTracking } from "./focus";
+import { installFocusScopeTracking } from "@/ui/focusScope";
+import {
+  EDITOR_AREA_SELECTOR,
+  focusEditor,
+  installFocusTracking,
+  notifyFocusElement,
+  onWorkbenchFocusChange,
+  type WorkbenchFocusTarget,
+} from "./focus";
 
 describe("focus after popups", () => {
   afterEach(() => {
@@ -121,5 +129,43 @@ describe("focus tracking", () => {
       [null, false],
     ]);
     dispose();
+  });
+
+  it("classifies editor panes, tool window chrome actions, and focused plugin iframes", () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    document.body.innerHTML = `
+      <div data-editor-area>
+        <section data-pane-id="p2" data-focus-scope=""><div class="cm-content" tabindex="0"></div></section>
+      </div>
+      <section data-toolwindow="plugin.k8s:k8s" data-focus-scope="">
+        <div data-toolwindow-actions=""><button id="hide">Hide</button></div>
+        <iframe id="k8s-frame" tabindex="0"></iframe>
+      </section>`;
+    const targets: WorkbenchFocusTarget[] = [];
+    const disposeScope = installFocusScopeTracking();
+    const dispose = installFocusTracking(() => {});
+    const offFocus = onWorkbenchFocusChange((t) => targets.push(t));
+
+    document.querySelector<HTMLElement>(".cm-content")!.focus();
+    document.getElementById("hide")!.focus();
+    const iframe = document.getElementById("k8s-frame") as HTMLIFrameElement;
+    // Simulate a click inside a sandboxed iframe: activeElement becomes the iframe and window blurs.
+    Object.defineProperty(document, "activeElement", { configurable: true, get: () => iframe });
+    window.dispatchEvent(new Event("blur"));
+    // Duplicate notification for the same iframe is deduplicated.
+    notifyFocusElement(iframe);
+
+    expect(targets).toEqual([
+      { kind: "editor", paneId: "p2" },
+      { kind: "toolWindow", id: "plugin.k8s:k8s", chrome: true },
+      { kind: "toolWindow", id: "plugin.k8s:k8s", chrome: false },
+    ]);
+    expect(document.querySelector('[data-toolwindow="plugin.k8s:k8s"]')).toHaveAttribute("data-focus-active", "");
+
+    Reflect.deleteProperty(document, "activeElement");
+    offFocus();
+    dispose();
+    disposeScope();
+    vi.restoreAllMocks();
   });
 });

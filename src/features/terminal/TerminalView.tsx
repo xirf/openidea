@@ -3,6 +3,7 @@ import clsx from "clsx";
 import { useProject } from "@/platform/project";
 import { isRemoteWindow, projectLocation, useRemote } from "@/platform/remote";
 import { EDITOR_TAB_MIME, toolWindowService } from "@/workbench/contributions";
+import { notifyToolWindowContentChanged } from "@/workbench/toolwindows/content";
 import { ToolWindowHeader, useOwnToolWindowHeader } from "@/workbench/toolwindows/ToolWindows";
 import { usePlatform } from "@/platform/platformInfo";
 import { commands, isTauri } from "@/platform/ipc";
@@ -283,6 +284,14 @@ export function TerminalView() {
   const split = typeof layout !== "string";
   // Split, each group shows a header of its own, as in IDEA.
   useOwnToolWindowHeader(split);
+
+  useEffect(
+    () =>
+      useTerminals.subscribe((s, prev) => {
+        if (s.activeTab !== prev.activeTab) notifyToolWindowContentChanged("terminal");
+      }),
+    [],
+  );
 
   // Showing an empty terminal window opens a "Local" tab, like IDEA. The window stays
   // mounted while hidden, so wait until it takes space again (not right after the last

@@ -17,6 +17,7 @@ export {
   unbindTerminals,
   newTabAt,
   requestCloseSession,
+  selectTab,
   sessionForTerminalId,
   sessionFromElement,
   splitTab,

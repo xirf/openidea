@@ -1,8 +1,45 @@
 /** Focus routing between tool windows and the editor area. */
 import { setContext, useContextKeys } from "@/platform/context";
+import { syncFocusScope } from "@/ui/focusScope";
 import { maybeEditorService } from "./contributions";
 
 export const EDITOR_AREA_SELECTOR = "[data-editor-area]";
+
+/** Where workbench focus landed, for Back/Forward navigation tracking. */
+export type WorkbenchFocusTarget =
+  | { kind: "toolWindow"; id: string; chrome: boolean }
+  | { kind: "editor"; paneId: string | null }
+  | { kind: "other" };
+
+const focusListeners = new Set<(target: WorkbenchFocusTarget) => void>();
+let activeTracker: ((el: Element | null) => void) | null = null;
+
+/** Subscribes to focus transitions between tool windows, editor panes, and other chrome. */
+export function onWorkbenchFocusChange(listener: (target: WorkbenchFocusTarget) => void): () => void {
+  focusListeners.add(listener);
+  return () => void focusListeners.delete(listener);
+}
+
+/** Reports that focus entered `el` (e.g. a sandboxed plugin iframe that does not bubble `focusin`). */
+export function notifyFocusElement(el: Element | null) {
+  syncFocusScope(el);
+  activeTracker?.(el);
+}
+
+function classifyFocus(el: Element | null): { twId: string | null; editor: boolean; target: WorkbenchFocusTarget } {
+  const tw = el?.closest?.("[data-toolwindow]");
+  const twId = tw?.getAttribute("data-toolwindow") ?? null;
+  const editor = !!el?.closest?.(EDITOR_AREA_SELECTOR);
+  if (twId) {
+    const chrome = !!el?.closest?.("[data-toolwindow-actions]");
+    return { twId, editor, target: { kind: "toolWindow", id: twId, chrome } };
+  }
+  if (editor) {
+    const paneId = el?.closest?.("[data-pane-id]")?.getAttribute("data-pane-id") ?? null;
+    return { twId: null, editor: true, target: { kind: "editor", paneId } };
+  }
+  return { twId: null, editor: false, target: { kind: "other" } };
+}
 
 /** Moves focus to the active editor (or the editor area when none is open). */
 export function focusEditor() {
@@ -51,25 +88,45 @@ function dropEditorCaret(e: FocusEvent) {
  * `activeToolWindow` and `editorAreaFocus`. Returns an uninstaller.
  */
 export function installFocusTracking(onToolWindowFocus: (id: string | null, editor: boolean) => void): () => void {
-  const onFocusIn = (e: FocusEvent) => {
-    const el = e.target as Element | null;
-    const tw = el?.closest?.("[data-toolwindow]");
-    const editor = !!el?.closest?.(EDITOR_AREA_SELECTOR);
-    onToolWindowFocus(tw?.getAttribute("data-toolwindow") ?? null, editor);
+  let lastEl: Element | null = null;
+  const handleFocus = (el: Element | null) => {
+    const { twId, editor, target } = classifyFocus(el);
+    if (el && el === lastEl && el instanceof HTMLIFrameElement) return;
+    lastEl = el;
+    onToolWindowFocus(twId, editor);
     setContext("editorAreaFocus", editor);
+    focusListeners.forEach((fn) => fn(target));
+  };
+  activeTracker = handleFocus;
+  const onFocusIn = (e: FocusEvent) => handleFocus(e.target as Element | null);
+  const checkIframeFocus = () => {
+    const active = document.activeElement;
+    if (active instanceof HTMLIFrameElement && document.hasFocus()) handleFocus(active);
+  };
+  const onWindowBlur = () => {
+    checkIframeFocus();
+    queueMicrotask(checkIframeFocus);
   };
   const onFocusOut = (e: FocusEvent) => {
     dropEditorCaret(e);
     if (e.relatedTarget) return;
-    // Focus left to nowhere (window blur keeps document.activeElement).
+    // Focus left to nowhere (window blur keeps document.activeElement) or into an iframe.
     queueMicrotask(() => {
-      if (document.activeElement && document.activeElement !== document.body) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLIFrameElement && document.hasFocus()) {
+        handleFocus(active);
+        return;
+      }
+      if (active && active !== document.body) return;
+      lastEl = null;
       onToolWindowFocus(null, false);
       setContext("editorAreaFocus", false);
+      focusListeners.forEach((fn) => fn({ kind: "other" }));
     });
   };
   document.addEventListener("focusin", onFocusIn);
   document.addEventListener("focusout", onFocusOut);
+  window.addEventListener("blur", onWindowBlur);
   // IDEA: closing the last popup / menu / dialog never leaves focus nowhere.
   let popupOpen = !!useContextKeys.getState().popupOpen;
   let refocus: ReturnType<typeof setTimeout> | undefined;
@@ -84,9 +141,11 @@ export function installFocusTracking(onToolWindowFocus: (id: string | null, edit
     });
   });
   return () => {
+    if (activeTracker === handleFocus) activeTracker = null;
     clearTimeout(refocus);
     unsubPopups();
     document.removeEventListener("focusin", onFocusIn);
     document.removeEventListener("focusout", onFocusOut);
+    window.removeEventListener("blur", onWindowBlur);
   };
 }

@@ -10,6 +10,7 @@ import {
   useToolWindowShown,
   type ToolWindowAnchor,
 } from "@/workbench/contributions";
+import { ToolWindowContentTabs } from "@/workbench/toolwindows/ToolWindows";
 import { currentViewLocation, pluginToolWindowId, useViewLocation, viewKey } from "./viewStore";
 import styles from "./PluginView.module.css";
 
@@ -92,16 +93,18 @@ function GroupView({ group, id }: { group: WindowGroup; id: string }) {
   return (
     <VerbatimTextContext.Provider value={true}>
       <div className={styles.view}>
-        <Tabs
-          variant="compact"
-          panelIdPrefix={id}
-          items={members.map(({ decl }) => ({ id: decl.id, label: decl.title }))}
-          activeId={active.decl.id}
-          onSelect={(viewId) => {
-            writeSelectedView(id, viewId, location);
-            group.state.setState({ selected: viewId });
-          }}
-        />
+        <ToolWindowContentTabs>
+          <Tabs
+            variant="compact"
+            panelIdPrefix={id}
+            items={members.map(({ decl }) => ({ id: decl.id, label: decl.title }))}
+            activeId={active.decl.id}
+            onSelect={(viewId) => {
+              writeSelectedView(id, viewId, location);
+              group.state.setState({ selected: viewId });
+            }}
+          />
+        </ToolWindowContentTabs>
         {members
           .filter((m) => visited.has(m.decl.id) || m.decl.id === activeId)
           .map((member) => {

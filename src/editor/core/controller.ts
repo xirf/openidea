@@ -46,7 +46,19 @@ import {
   type TextEditorWrapperContribution,
 } from "@/workbench/contributions";
 import { useDistractionFree } from "@/workbench/distractionFree";
-import { restoreMaximizedToolWindow } from "@/workbench/toolwindows/store";
+import { onWorkbenchFocusChange } from "@/workbench/focus";
+import {
+  activeToolWindowContent,
+  onToolWindowContentChange,
+  restoreToolWindowContent,
+} from "@/workbench/toolwindows/content";
+import {
+  clearToolWindowFocusRequest,
+  focusToolWindow,
+  restoreMaximizedToolWindow,
+  setFocusedToolWindow,
+  useToolWindowLayout,
+} from "@/workbench/toolwindows/store";
 import { ask, confirm } from "@/workbench/messages";
 import { t, tx } from "@/platform/i18n";
 import { call, commands, isErrorKind, isTauri } from "@/platform/ipc";
@@ -322,6 +334,10 @@ export class EditorController implements SlotHost {
   private openSequence = 0;
   private selectionRequests = new Map<string, number>();
   private activationGeneration = 0;
+  private navGeneration = 0;
+  /** Tab id that just regained focus from a tool window, so a click onto a line doesn't record its old line too. */
+  private justFocusedFromToolWindow: string | null = null;
+  private justFocusedTimer: ReturnType<typeof setTimeout> | undefined;
   private admitting = false;
   /** Tabs restored from a saved session: not a user's activation, so a pending open still activates its tab. */
   private restoring = false;
@@ -388,6 +404,27 @@ export class EditorController implements SlotHost {
           }
         }
         if (next !== current) useTabs.setState(next, true);
+      }),
+      onWorkbenchFocusChange((target) => {
+        if (this.navSuppress > 0) return;
+        if (target.kind === "toolWindow") {
+          if (target.chrome) return;
+          if (!this.nav.current?.toolWindow) this.recordLeaving();
+          this.recordToolWindow(target.id);
+          return;
+        }
+        if (target.kind === "editor") {
+          if (target.paneId) {
+            const s = useTabs.getState();
+            if (s.panes[target.paneId] && s.activePane !== target.paneId)
+              useTabs.setState({ ...s, activePane: target.paneId }, true);
+          }
+          this.recordActiveEditor(true);
+        }
+      }),
+      onToolWindowContentChange((id) => {
+        if (this.navSuppress > 0 || useToolWindowLayout.getState().focused !== id) return;
+        this.recordToolWindow(id);
       }),
     );
     tabOptions.activateOnClose = editorPrefs().tabs.activateOnClose as typeof tabOptions.activateOnClose;
@@ -518,6 +555,8 @@ export class EditorController implements SlotHost {
     this.sessionRoot = null;
     ++this.projectGeneration;
     clearTimeout(this.sessionTimer);
+    clearTimeout(this.justFocusedTimer);
+    this.justFocusedFromToolWindow = null;
     const documents = customDocuments(useTabs.getState(), useContributions.getState().editorKinds);
     this.disposers.splice(0).forEach((d) => d());
     this.closeSession = null;
@@ -819,7 +858,7 @@ export class EditorController implements SlotHost {
       if (slot) {
         // The editor is the context again: the navigation bar leaves the project view's node.
         clearProjectViewLead();
-        this.recordNav(slot, true);
+        if (!useToolWindowLayout.getState().focused) this.recordNav(slot, true);
       }
     }
     this.scheduleStatus();
@@ -853,9 +892,16 @@ export class EditorController implements SlotHost {
   onSelection(slot: EditorSlot, navigatedFrom?: { line: number; col: number }) {
     if (slot !== this.activeSlot) return;
     if (navigatedFrom && this.navSuppress === 0 && !slot.disposed) {
-      // The place left behind is where the caret was right before the navigation.
-      this.nav.update({ path: slot.model.path, ...navigatedFrom });
-      this.recordNav(slot, true);
+      if (this.justFocusedFromToolWindow === slot.tabId) {
+        this.justFocusedFromToolWindow = null;
+        clearTimeout(this.justFocusedTimer);
+        this.replaceNav(slot);
+      } else {
+        // The place left behind is where the caret was right before the navigation.
+        const paneId = this.locateTab(slot.tabId)?.paneId;
+        this.nav.update({ path: slot.model.path, ...navigatedFrom, ...(paneId ? { paneId } : {}) });
+        this.recordNav(slot, true);
+      }
     }
     // The status bar reflects the view state synchronously (programmatic and
     // synthetic selection changes included); events / history are throttled.
@@ -1125,60 +1171,197 @@ export class EditorController implements SlotHost {
 
   // --- navigation history --------------------------------------------------------------
 
-  /** `navigation`: the caret got here by a navigation (see NavigationHistory.update). */
-  private recordNav(slot: EditorSlot, navigation = false) {
-    if (this.navSuppress > 0 || slot.disposed) return;
+  private slotLocation(slot: EditorSlot): Omit<NavigationLocation, "time"> {
     const c = slot.caret();
     // A view standing in for the editor (Markdown Preview only) is where the reader is.
     const shown = shownLine(slot.model.path);
     const loc = shown === null || shown === c.line ? { line: c.line, col: c.col } : { line: shown, col: 0 };
-    this.nav.update({ path: slot.model.path, ...loc }, navigation);
+    const paneId = this.locateTab(slot.tabId)?.paneId;
+    return { path: slot.model.path, ...loc, ...(paneId ? { paneId } : {}) };
+  }
+
+  private markFocusedFromToolWindow(tabId: string) {
+    this.justFocusedFromToolWindow = tabId;
+    clearTimeout(this.justFocusedTimer);
+    this.justFocusedTimer = setTimeout(() => {
+      if (this.justFocusedFromToolWindow === tabId) this.justFocusedFromToolWindow = null;
+    }, 0);
+  }
+
+  /** `navigation`: the caret got here by a navigation (see NavigationHistory.update). */
+  private recordNav(slot: EditorSlot, navigation = false) {
+    if (this.navSuppress > 0 || slot.disposed) return;
+    if (!navigation && (useToolWindowLayout.getState().focused || this.nav.current?.toolWindow)) return;
+    const fromToolWindow = !!this.nav.current?.toolWindow;
+    this.nav.update(this.slotLocation(slot), navigation);
+    if (fromToolWindow) this.markFocusedFromToolWindow(slot.tabId);
+  }
+
+  private replaceNav(slot: EditorSlot) {
+    if (this.navSuppress > 0 || slot.disposed) return;
+    this.nav.replaceCurrent(this.slotLocation(slot));
+  }
+
+  private recordInput(input: EditorInput, paneId: string | undefined, navigation = true) {
+    if (this.navSuppress > 0 || isTextInput(input)) return;
+    const kind = useContributions.getState().editorKinds.get(input.kind);
+    const place = kind?.navigationInput?.(input) ?? input;
+    this.nav.update(
+      { path: input.path ?? "", line: 0, col: 0, input: place, ...(paneId ? { paneId } : {}) },
+      navigation,
+    );
+  }
+
+  private recordActiveEditor(navigation = true) {
+    if (this.navSuppress > 0) return;
+    if (this.activeSlot && !this.activeSlot.disposed) {
+      this.recordNav(this.activeSlot, navigation);
+      return;
+    }
+    const input = this.activeInput();
+    if (!input || isTextInput(input)) return;
+    this.recordInput(input, useTabs.getState().activePane, navigation);
+  }
+
+  private recordToolWindow(id: string) {
+    if (this.navSuppress > 0) return;
+    const content = activeToolWindowContent(id) ?? undefined;
+    const loc: Omit<NavigationLocation, "time"> = {
+      path: "",
+      line: 0,
+      col: 0,
+      toolWindow: { id, ...(content ? { content } : {}) },
+    };
+    const cur = this.nav.current;
+    // Lazy tool windows (Terminal) focus their body before their first tab mounts: attach
+    // the initial content id to the current entry instead of pushing a duplicate stop.
+    if (cur?.toolWindow?.id === id && !cur.toolWindow.content && content) {
+      this.nav.replaceCurrent(loc);
+      return;
+    }
+    this.nav.update(loc, true);
   }
 
   /**
-   * The place a navigation leaves: the text editor's caret, or a tab showing no text editor
-   * (a diff) as a whole, so Back returns to it as IDEA does.
+   * The place a navigation leaves: the focused tool window, the text editor's caret, or
+   * a non-text editor tab (diff, agent chat, terminal tab…) as a whole.
    */
   private recordLeaving() {
     if (this.navSuppress > 0) return;
-    if (this.activeSlot) return this.recordNav(this.activeSlot);
+    const focusedTw = useToolWindowLayout.getState().focused;
+    if (focusedTw) {
+      this.recordToolWindow(focusedTw);
+      return;
+    }
+    if (this.activeSlot && !this.activeSlot.disposed) {
+      this.recordNav(this.activeSlot);
+      return;
+    }
     const input = this.activeInput();
-    if (!input?.path || isTextInput(input)) return;
-    const kind = useContributions.getState().editorKinds.get(input.kind);
-    const place = kind?.navigationInput?.(input) ?? input;
-    this.nav.update({ path: input.path, line: 0, col: 0, input: place }, true);
+    if (!input || isTextInput(input)) return;
+    this.recordInput(input, useTabs.getState().activePane, true);
   }
 
-  /** Whether the active tab is the current place (a tab place, as a text editor's records itself). */
+  /** Whether the currently focused part of the workbench already shows `nav.current`. */
   private showsCurrentPlace(): boolean {
-    const key = this.nav.current?.input?.key;
-    return !!key && this.activeInput()?.key === key;
+    const cur = this.nav.current;
+    if (!cur) return false;
+    const tw = useToolWindowLayout.getState();
+    const focusedTw = tw.focused;
+    if (cur.toolWindow) {
+      if (focusedTw !== cur.toolWindow.id && tw.focusRequest?.id !== cur.toolWindow.id) return false;
+      if (!cur.toolWindow.content) return true;
+      const active = activeToolWindowContent(cur.toolWindow.id);
+      return !active || active === cur.toolWindow.content;
+    }
+    if (focusedTw) return false;
+    const s = useTabs.getState();
+    const paneMatches = !cur.paneId || !s.panes[cur.paneId] || s.activePane === cur.paneId;
+    if (cur.input) return this.activeInput()?.key === cur.input.key && paneMatches;
+    return !!this.activeSlot && !this.activeSlot.disposed && this.activeSlot.model.path === cur.path && paneMatches;
+  }
+
+  private canNavigateTo(loc: NavigationLocation): boolean {
+    if (loc.toolWindow) {
+      const tw = useContributions.getState().toolWindows.get(loc.toolWindow.id);
+      if (!tw) return false;
+      return !!useProject.getState().project || tw.requiresProject === false;
+    }
+    if (loc.input) {
+      const kind = useContributions.getState().editorKinds.get(loc.input.kind);
+      if (kind?.canNavigate) return kind.canNavigate(loc.input, !!findTab(useTabs.getState(), loc.input.key));
+    }
+    return true;
+  }
+
+  private preferredPaneFor(loc: NavigationLocation): string | undefined {
+    const id = loc.paneId;
+    if (!id) return undefined;
+    const s = useTabs.getState();
+    const pane = s.panes[id];
+    if (!pane) return undefined;
+    const matches = (t: Tab) =>
+      loc.input ? t.input.key === loc.input.key : isTextInput(t.input) && t.input.path === loc.path;
+    if (pane.tabs.some(matches)) return id;
+    const openElsewhere = Object.values(s.panes).some((p) => p.tabs.some(matches));
+    return openElsewhere ? undefined : id;
   }
 
   async navigateTo(loc: NavigationLocation | null) {
     if (!loc) return;
+    const gen = ++this.navGeneration;
     this.navSuppress++;
     try {
+      if (loc.toolWindow) {
+        ++this.activationGeneration;
+        const { id, content } = loc.toolWindow;
+        if (content) {
+          const restored = restoreToolWindowContent(id, content);
+          if (!restored) {
+            const actual = activeToolWindowContent(id);
+            this.nav.replaceCurrent({
+              path: "",
+              line: 0,
+              col: 0,
+              toolWindow: { id, ...(actual ? { content: actual } : {}) },
+            });
+          }
+        }
+        focusToolWindow(id);
+        return;
+      }
+      clearToolWindowFocusRequest();
+      if (useToolWindowLayout.getState().focused) setFocusedToolWindow(null, true);
+      const pane = this.preferredPaneFor(loc);
       // At the place recorded on leaving it (a diff at its caret): a background tab shows afresh.
-      if (loc.input) await this.openInput(loc.input, { focus: true });
-      else await this.openFile(loc.path, { selection: { line: loc.line, col: loc.col }, focus: true });
+      if (loc.input) await this.openInput(loc.input, { ...(pane ? { pane } : {}), focus: true });
+      else
+        await this.openFile(loc.path, {
+          ...(pane ? { pane } : {}),
+          selection: { line: loc.line, col: loc.col },
+          focus: true,
+        });
     } finally {
       this.navSuppress--;
-      if (this.activeSlot) this.recordNav(this.activeSlot);
+      if (gen === this.navGeneration && !loc.toolWindow && this.activeSlot) this.recordNav(this.activeSlot);
     }
   }
 
   back() {
-    const slot = this.activeSlot;
-    if (slot && !slot.disposed) this.recordNav(slot);
-    // Nothing shows the current place (its last tab was closed, or another tab is active):
+    const focusedTw = useToolWindowLayout.getState().focused;
+    if (!focusedTw) {
+      const slot = this.activeSlot;
+      if (slot && !slot.disposed && !this.nav.current?.toolWindow) this.recordNav(slot);
+    }
+    // Nothing shows the current place (its last tab was closed, or another tab/window is active):
     // going back returns to it first, as in IDEA.
-    else if (!this.showsCurrentPlace()) return this.navigateTo(this.nav.current);
-    return this.navigateTo(this.nav.back());
+    if (!this.showsCurrentPlace() && this.nav.current && this.canNavigateTo(this.nav.current))
+      return this.navigateTo(this.nav.current);
+    return this.navigateTo(this.nav.back((loc) => this.canNavigateTo(loc)));
   }
 
   forward() {
-    return this.navigateTo(this.nav.forward());
+    return this.navigateTo(this.nav.forward((loc) => this.canNavigateTo(loc)));
   }
 
   /** Navigate › Last Edit Location (⇧⌘⌫): repeated, walks back through older edits. */
@@ -1242,7 +1425,7 @@ export class EditorController implements SlotHost {
 
   async openFile(path: string, o: OpenOptions = {}): Promise<void> {
     // The place left behind, as it is now (a preview may have scrolled since it was recorded).
-    this.recordLeaving();
+    if (o.focus !== false || !useToolWindowLayout.getState().focused) this.recordLeaving();
     return this.openFileRequest(path, o, this.openingGeneration(o));
   }
 
@@ -1306,6 +1489,7 @@ export class EditorController implements SlotHost {
 
   async openInput(input: EditorInput, o: OpenOptions = {}) {
     if (input.path && isClassFile(input.path)) return this.openFile(input.path, o);
+    if (o.focus !== false || !useToolWindowLayout.getState().focused) this.recordLeaving();
     return this.admitInput(input, o, this.openingGeneration(o));
   }
 
@@ -1404,7 +1588,7 @@ export class EditorController implements SlotHost {
       const before = useTabs.getState();
       let s = before;
       const activate = this.isCurrentOpening(generation);
-      if (activate) restoreMaximizedToolWindow();
+      const restored = activate ? restoreMaximizedToolWindow() : false;
       const kinds = useContributions.getState().editorKinds;
       const lifecycle = documentLifecycle(input, kinds);
       const canPreview = !lifecycle || (lifecycle.allowPreview && !documentDirty({ input, lifecycle }));
@@ -1538,12 +1722,17 @@ export class EditorController implements SlotHost {
         slot.reveal({ anchor: head, head: anchor, center: true });
       }
       if (o.focus !== false && canFocus()) {
-        if (slot.view) slot.focus();
+        if (restored) {
+          requestAnimationFrame(() => {
+            if (canFocus()) this.focus();
+          });
+        } else if (slot.view) slot.focus();
         else slot.wantsFocus = true;
       }
     } finally {
       this.navSuppress--;
-      if (this.navSuppress === 0 && this.activeSlot) this.recordNav(this.activeSlot, true);
+      if (this.navSuppress === 0 && (o.focus !== false || !useToolWindowLayout.getState().focused))
+        this.recordActiveEditor(true);
     }
   }
 
@@ -1584,8 +1773,14 @@ export class EditorController implements SlotHost {
 
   activate(paneId: string, tabId: string, focus = true) {
     const restored = restoreMaximizedToolWindow();
+    const shouldRecord = focus || !useToolWindowLayout.getState().focused;
+    if (shouldRecord) this.recordLeaving();
     ++this.activationGeneration;
     useTabs.setState((s) => activateTab(setActivePane(s, paneId), paneId, tabId), true);
+    if (shouldRecord) {
+      const tab = this.activeTabOf();
+      if (tab && !isTextTab(tab)) this.recordActiveEditor(true);
+    }
     if (focus) {
       if (restored) {
         requestAnimationFrame(() => this.focus());
@@ -1992,7 +2187,10 @@ export class EditorController implements SlotHost {
     this.focus();
   }
   cycle(delta: number) {
+    this.recordLeaving();
     this.apply((s) => cycleTab(s, delta));
+    const tab = this.activeTabOf();
+    if (tab && !isTextTab(tab)) this.recordActiveEditor(true);
     this.focus();
   }
   async reopenClosed(): Promise<void> {
